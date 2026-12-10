@@ -29,11 +29,12 @@ habitat_shard_sum       frost_risk_guard
                    ▼
             botanic_wal_db
                    │
-                   ▼
-            nursery_parity
+        ┌──────────┴───────────┐
+        ▼                      ▼
+   frost_recheck        nursery_parity
 ```
 
-顶层 `pipeline.py` 编排前六个领域服务形成完整事务写路径；`http_api.py` 与 `cli.py` 作为标准库入口层调用 `pipeline.py` 与 `nursery_parity`。
+顶层 `pipeline.py` 编排前六个领域服务形成完整事务写路径，并调用 `frost_recheck` 对 `botanic_wal_db` 的逐地块限制台账做保守复查裁决；`http_api.py` 与 `cli.py` 作为标准库入口层调用 `pipeline.py` 与 `nursery_parity`。`frost_recheck` 仅依赖账本契约层的复查校验异常，不反向引用账本写事务，依赖方向保持无环。
 
 ## 3. 核心数值与一致性设计
 
@@ -48,6 +49,11 @@ habitat_shard_sum       frost_risk_guard
 
 ### 3.4 微批梯度累积与跨模块版本围栏
 `site_score_accum` 在 30 位十进制缓冲区内累计各微批的逐样本梯度和，刷新步骤时按总样本数取平均并执行防溢出最大绝对值预缩放 L2 范数裁剪，随后应用季节衰减学习率更新四维特征权重。每次提交、撤回或回滚均在 `botanic_wal_db` 的 `BEGIN IMMEDIATE` 事务内递增 `policy_version`，并同步更新 `site_score_accum`（清空残留梯度缓冲）与 `frost_risk_guard` 活跃策略版本，使任何持旧版本号的过期写入在三个子模块均被拦截。
+
+### 3.5 霜冻复查的保守逐地块裁决与只追加台账
+霜袋隔离提交时，`pipeline.py` 将隔离/衰减分片内的每个有效地块写入 `plot_restrictions`，并以对应 `frost_holds.hold_id` 作为 `basis_hold_id`。复查到达后，`frost_recheck` 先对观测去重并校验其必须引用当前活跃限制行，再仅解除观测为 `recovered=true` 的地块；未复测或复测未恢复的地块即使与解除地块同片也保持原依据，从而在部分到齐时释放保育窗口而不放过未复测地块。
+
+解除不删除旧行：旧限制行置 `active=0` 并记录 `superseded_by_row`，同时追加 `source='recheck_release'` 的审计行；`frost_rechecks` 保存语义负载哈希与完整回执。同键同文直接回放原回执，不产生新检查点或解除凭据；同键异文在事务内抛 `IdempotencyConflictError` 并整体回滚。回滚时仅撤销目标检查点之后产生的解除——按释放行的 `superseded_by_row` 精确重新激活对应 hold 行，目标点及之前的解除继续有效，任何地块的历史记录均保留在台账中。
 
 ## 4. 第二阶段演进方向
 

@@ -26,6 +26,17 @@
 - `botanic_epochs`：`epoch_id`（主键）、`policy_version`（唯一递增策略版本）、`parent_epoch_id`、`status`（`active` / `rolled_back`）、`weights_json`、`grand_score_dec`、`reduction_digest`、`note`、`created_ts`。
 - `plot_commits`：`commit_key`（幂等主键）、`epoch_id`（外键）、`policy_version`、`shard_ids_csv`、`plot_count`、`score_dec`、`payload_hash`、`status`（`committed` / `retracted` / `rolled_back`）、`created_ts`。
 - `frost_holds`：`hold_id`（主键）、`epoch_id`（外键）、`policy_version`、`shard_id`、`severity`（`quarantined` / `attenuated`）、`reason`、`active`（`0` / `1`）。
+- `plot_restrictions`：逐地块霜冻限制台账（只追加审计行，不物理删除）。`row_id`（主键）、`plot_id`、`shard_id`、`severity`、`source`（`hold_seed` / `recheck_release`）、`basis_hold_id`（最后有效依据）、`reason`、`epoch_id`、`policy_version`、`active`（`0` / `1`）、`superseded_by_row`、`created_ts`。
+- `frost_rechecks`：霜冻复查幂等回执。`recheck_key`（主键）、`epoch_id`（外键）、`policy_version`、`expected_policy_version`、`payload_hash`、`observed_count`、`released_plot_ids_csv`、`retained_plot_ids_csv`、`restricted_plot_ids_csv`、`status`（`committed` / `rolled_back`）、`created_ts`。
+
+### 1.3 霜冻复查裁决规则
+
+1. **保守逐地块解除**：仅当复查显式观测到某受限地块 `recovered=true` 时才解除；同片未复测地块一律保留其最后有效 `basis_hold_id`，不随片放行。
+2. **部分到齐**：观测到的已恢复地块解除，未观测与观测未恢复地块继续挂起，系统按地块而非整片裁决。
+3. **幂等**：同一 `recheck_key` 且语义负载哈希相同，回放原回执，不新增检查点、策略版本或解除凭据；负载哈希不包含 `expected_policy_version`，故同文即使携带旧版本仍返回原回执。
+4. **整次拒收**：同一 `recheck_key` 携带不同观测内容返回 `409 IdempotencyConflictError`，事务回滚，名单与版本链不变。
+5. **版本围栏**：新复查的 `expected_policy_version` 必须等于当前活跃版本，否则 `409 OptimisticLockConflictError`；目标版本之后到达的复查不能改写名单。
+6. **记录不丢失**：解除只把旧限制行置为非活跃并追加 `recheck_release` 行；回滚按 `superseded_by_row` 精确恢复被本次回滚撤销的解除，目标检查点及之前的解除保持有效。
 
 ## 2. HTTP API 规范
 
@@ -67,10 +78,29 @@
 ### 2.6 `POST /api/v1/nursery/retract`
 请求体：`{"commit_key": "late_batch_02", "expected_policy_version": 3}`。将目标提交标记为 `retracted`，精确重算剩余地块聚合总分并写入新的活跃检查点。
 
+### 2.7 `POST /api/v1/nursery/frost-recheck`
+请求体：
+```json
+{
+  "recheck_key": "frost_recheck_01",
+  "expected_policy_version": 3,
+  "observations": [
+    {"plot_id": "PLT-YN-001", "shard_id": "shard_alpine_a", "recheck_ts": 1767312000, "recovered": true, "note": "new_growth_ok"}
+  ]
+}
+```
+响应包含 `epoch_id`、`policy_version`、`idempotent_replay`、`status`、`observed_count`、`released_plot_ids`、`retained_plot_ids`、`restricted_plot_ids` 与带最后有效依据的 `restricted_plots`。同键同文回放保持原回执且不新增版本；同键异文返回 `409`；旧策略版本或引用无活跃限制记录的地块分别返回 `409` 与 `400`。
+
+### 2.8 `GET /api/v1/nursery/restricted-plots`
+返回当前受限地块名单 `restricted_plot_ids` 及每个地块的最后有效依据 `restricted_plots`（含 `basis_hold_id`、`severity`、`source`、`reason`、`epoch_id`、`policy_version`）。
+
 ## 3. CLI 命令契约
 
 - `python3 -m endemic_nursery_rank.cli demo [--dataset PATH]`
 - `python3 -m endemic_nursery_rank.cli bench [--items N] [--batches B]`
+- `python3 -m endemic_nursery_rank.cli frost-recheck --input PATH [--db-path PATH]`
+- `python3 -m endemic_nursery_rank.cli restricted-list [--db-path PATH]`
+- `python3 -m endemic_nursery_rank.cli recheck-bench [--plots N]`
 - `python3 -m endemic_nursery_rank.cli fault-replay [--dataset PATH]`
 - `python3 -m endemic_nursery_rank.cli serve [--host HOST] [--port PORT] [--db-path PATH]`
 

@@ -4,9 +4,13 @@ from .contracts import (
     CommitOutcome,
     EpochCheckpoint,
     FrostHoldRecord,
+    FrostRecheckOutcome,
+    FrostRecheckRecord,
     IdempotencyConflictError,
     OptimisticLockConflictError,
     PlotCommitRecord,
+    PlotRestrictionRecord,
+    RecheckValidationError,
     RollbackOutcome,
 )
 from .service import BotanicWalDbService
@@ -16,8 +20,12 @@ __all__ = [
     "CommitOutcome",
     "EpochCheckpoint",
     "FrostHoldRecord",
+    "FrostRecheckOutcome",
+    "FrostRecheckRecord",
     "IdempotencyConflictError",
     "OptimisticLockConflictError",
     "PlotCommitRecord",
+    "PlotRestrictionRecord",
+    "RecheckValidationError",
     "RollbackOutcome",
 ]

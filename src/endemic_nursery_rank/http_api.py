@@ -11,7 +11,9 @@ from urllib.parse import urlparse
 from endemic_nursery_rank.botanic_wal_db import (
     IdempotencyConflictError,
     OptimisticLockConflictError,
+    RecheckValidationError,
 )
+from endemic_nursery_rank.frost_recheck import PlotRecheckObservation
 from endemic_nursery_rank.frost_risk_guard import StaleFrostPolicyError
 from endemic_nursery_rank.pipeline import NurseryRankPipeline
 from endemic_nursery_rank.plot_taxon_intake import PlotCandidate
@@ -39,6 +41,16 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
         "method": "POST",
         "path": "/api/v1/nursery/retract",
         "summary": "Retract a late/invalidated batch commit and reconcile exact residual totals",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/nursery/frost-recheck",
+        "summary": "Submit post-frost per-plot recheck and conservatively release cleared plots",
+    },
+    {
+        "method": "GET",
+        "path": "/api/v1/nursery/restricted-plots",
+        "summary": "Read current restricted plot list with the last valid hold basis per plot",
     },
 )
 
@@ -115,6 +127,31 @@ class NurseryHttpApp:
                 )
                 return int(HTTPStatus.OK), result
 
+            if verb == "POST" and path == "/api/v1/nursery/frost-recheck":
+                payload = self._decode_json(body_bytes)
+                recheck_key = str(payload["recheck_key"])
+                observations_raw = payload.get("observations", [])
+                if not isinstance(observations_raw, list):
+                    raise ValueError("observations must be a JSON array")
+                observations = [
+                    PlotRecheckObservation.from_mapping(row) for row in observations_raw
+                ]
+                expected_ver = payload.get("expected_policy_version")
+                result = self._pipeline.submit_frost_recheck(
+                    recheck_key=recheck_key,
+                    observations=observations,
+                    expected_policy_version=None if expected_ver is None else int(expected_ver),
+                )
+                return int(HTTPStatus.OK), result
+
+            if verb == "GET" and path == "/api/v1/nursery/restricted-plots":
+                return int(HTTPStatus.OK), {
+                    "restricted_plots": self._pipeline.get_restricted_plots(),
+                    "restricted_plot_ids": [
+                        item["plot_id"] for item in self._pipeline.get_restricted_plots()
+                    ],
+                }
+
             return int(HTTPStatus.NOT_FOUND), {
                 "error": "not_found",
                 "message": f"No route for {verb} {path}",
@@ -129,7 +166,13 @@ class NurseryHttpApp:
                 "error": type(exc).__name__,
                 "message": str(exc),
             }
-        except (KeyError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        except (
+            KeyError,
+            ValueError,
+            TypeError,
+            json.JSONDecodeError,
+            RecheckValidationError,
+        ) as exc:
             return int(HTTPStatus.BAD_REQUEST), {
                 "error": type(exc).__name__,
                 "message": str(exc),

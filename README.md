@@ -23,6 +23,9 @@ PYTHONPATH=src python3 -m endemic_nursery_rank.cli demo
 # 运行吞吐、P95 延迟与峰值内存基准
 PYTHONPATH=src python3 -m endemic_nursery_rank.cli bench --items 400 --batches 4
 
+# 运行万块霜冻复查延迟、名单回读与峰值内存预算演练
+PYTHONPATH=src python3 -m endemic_nursery_rank.cli recheck-bench --plots 10000
+
 # 运行单条/微批/全批/乱序/多分片/填充等价探测与回滚隔离演练
 PYTHONPATH=src python3 -m endemic_nursery_rank.cli fault-replay
 
@@ -32,7 +35,7 @@ PYTHONPATH=src python3 -m endemic_nursery_rank.cli serve --host 127.0.0.1 --port
 
 ## Architecture & Modules
 
-项目源码位于 `src/endemic_nursery_rank/`，按单向无环依赖划分为 7 个物理独立领域子包与顶层编排入口：
+项目源码位于 `src/endemic_nursery_rank/`，按单向无环依赖划分为 8 个物理独立领域子包与顶层编排入口：
 
 | 子包 | 职责 | 核心不变量 |
 | --- | --- | --- |
@@ -41,7 +44,8 @@ PYTHONPATH=src python3 -m endemic_nursery_rank.cli serve --host 127.0.0.1 --port
 | `habitat_shard_sum` | 30 位高精度十进制规范成对分片归约、确定性重排与迟到地块精确撤回 | 单条/微批/全批/乱序/多分片/填充归约摘要一致，迟到地块撤回无浮点漂移 |
 | `site_score_accum` | 适生区推荐微批梯度累积、L2 范数裁剪、季节学习率衰减与策略版本围栏 | 不同微批粒度产生一致权重更新，大梯度范数缩放无溢出，过期策略版本直接拒收 |
 | `frost_risk_guard` | 霜袋与病害异常分片稳健衰减隔离与极端 logit 移位对数域归一化 | 稳健中位数绝对偏差识别异常分片，极端正负 logit 归一化恒为有限概率分布 |
-| `botanic_wal_db` | SQLite WAL 事务账本（`botanic_epochs`、`plot_commits`、`frost_holds`） | `BEGIN IMMEDIATE` 乐观锁防并发覆盖、提交键幂等去重、迟到撤回与回滚版本递增 |
+| `botanic_wal_db` | SQLite WAL 事务账本（`botanic_epochs`、`plot_commits`、`frost_holds`、`plot_restrictions`、`frost_rechecks`） | `BEGIN IMMEDIATE` 乐观锁防并发覆盖、提交键幂等去重、迟到撤回与回滚版本递增、复查回执幂等与逐地块限制台账只追加不丢失 |
+| `frost_recheck` | 霜冻复查保守逐地块裁决与语义负载哈希 | 仅显式复测恢复的地块解除，同片未复测地块保留最后有效依据；同键同文保持原回执，同键异文整次拒收 |
 | `nursery_parity` | 6 拓扑等价性验证、跨子包回滚隔离演练与 `tracemalloc` 线性内存探测 | 全量拓扑重排与总分零漂移，回滚隔离过期累积器与策略评估，验证 O(N) 内存伸缩 |
 
 ## HTTP API & CLI
@@ -54,6 +58,8 @@ PYTHONPATH=src python3 -m endemic_nursery_rank.cli serve --host 127.0.0.1 --port
 - `GET /api/v1/nursery/epochs`：查询活跃检查点、历史版本链、提交记录与霜袋冻结清单。
 - `POST /api/v1/nursery/rollback`：回滚账本至指定历史检查点，严格递增策略版本并清空下游过期梯度缓存。
 - `POST /api/v1/nursery/retract`：撤回迟到或失效批次，重新计算精确剩余总分与重排摘要。
+- `POST /api/v1/nursery/frost-recheck`：提交霜冻后逐地块复查，保守解除已复测恢复地块并返回当前受限名单。
+- `GET /api/v1/nursery/restricted-plots`：读取当前受限地块名单及每个地块的最后有效依据。
 
 详细接口契约与数据模型见 [docs/SPEC.md](docs/SPEC.md)，系统架构与数据流见 [docs/DESIGN.md](docs/DESIGN.md)。
 

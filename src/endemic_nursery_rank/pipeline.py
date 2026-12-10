@@ -7,7 +7,11 @@ import hashlib
 import json
 from typing import Any, Sequence
 
-from endemic_nursery_rank.botanic_wal_db import BotanicWalDbService
+from endemic_nursery_rank.botanic_wal_db import (
+    BotanicWalDbService,
+    IdempotencyConflictError,
+)
+from endemic_nursery_rank.frost_recheck import FrostRecheckService, PlotRecheckObservation
 from endemic_nursery_rank.frost_risk_guard import FrostGuardPolicy, FrostRiskGuardService
 from endemic_nursery_rank.habitat_shard_sum import HabitatShardSumService, ShardContribution
 from endemic_nursery_rank.microclim_align import MicroclimAlignService
@@ -124,6 +128,16 @@ class NurseryRankPipeline:
         ).hexdigest()
 
         shard_ids = tuple(sorted({item.shard_id for item in intake_res.accepted}))
+        hold_status_by_shard = {
+            item.shard_id: item.status
+            for item in frost_decision.assessments
+            if item.status in ("quarantined", "attenuated")
+        }
+        restricted_plots = tuple(
+            (item.plot_id, item.shard_id, hold_status_by_shard[item.shard_id])
+            for item in aligned_res
+            if item.shard_id in hold_status_by_shard
+        )
         outcome = self._db.commit_batch(
             commit_key=commit_key,
             expected_policy_version=req_ver,
@@ -134,6 +148,7 @@ class NurseryRankPipeline:
             reduction_digest=summary.reduction_digest,
             weights_json=step_res.weights.to_json(),
             assessments=frost_decision.assessments,
+            restricted_plots=restricted_plots,
         )
 
         if not outcome.idempotent_replay:
@@ -216,15 +231,108 @@ class NurseryRankPipeline:
             "new_policy_version": rb.new_policy_version,
             "invalidated_commit_keys": list(rb.invalidated_commit_keys),
             "released_hold_ids": list(rb.released_hold_ids),
+            "rolled_back_recheck_keys": list(rb.rolled_back_recheck_keys),
+            "deactivated_restriction_rows": rb.deactivated_restriction_rows,
+            "restored_restriction_rows": rb.restored_restriction_rows,
+            "restricted_plot_ids": [item.plot_id for item in self._db.list_restricted_plots()],
             "weights": asdict(self._accum.current_weights),
         }
 
+    def submit_frost_recheck(
+        self,
+        recheck_key: str,
+        observations: Sequence[PlotRecheckObservation],
+        expected_policy_version: int | None = None,
+    ) -> dict[str, Any]:
+        """Apply a post-frost recheck and return the current restricted plot list with its basis."""
+        active_epoch = self._db.get_active_epoch()
+        req_ver = (
+            active_epoch.policy_version
+            if expected_policy_version is None
+            else int(expected_policy_version)
+        )
+        payload_hash = FrostRecheckService.compute_payload_hash(
+            recheck_key, tuple(observations)
+        )
+
+        # An existing receipt short-circuits arbitration: replays must keep the
+        # original verdict even after the ledger has since changed or rolled back.
+        existing = self._db.get_frost_recheck(recheck_key)
+        if existing is not None:
+            if existing.payload_hash != payload_hash:
+                raise IdempotencyConflictError(
+                    f"recheck_key={recheck_key} already submitted with different payload_hash"
+                )
+            return {
+                "recheck_key": existing.recheck_key,
+                "epoch_id": existing.epoch_id,
+                "policy_version": existing.policy_version,
+                "expected_policy_version": existing.expected_policy_version,
+                "idempotent_replay": True,
+                "status": existing.status,
+                "observed_count": existing.observed_count,
+                "released_plot_ids": list(existing.released_plot_ids),
+                "retained_plot_ids": list(existing.retained_plot_ids),
+                "restricted_plot_ids": list(existing.restricted_plot_ids),
+                "restricted_plots": self.get_restricted_plots(),
+            }
+
+        active_rows = self._db.list_restricted_plots()
+        arbitration = FrostRecheckService.arbitrate(
+            recheck_key=recheck_key,
+            observations=observations,
+            active_restricted_plot_ids=tuple(item.plot_id for item in active_rows),
+        )
+        outcome = self._db.apply_frost_recheck(
+            recheck_key=recheck_key,
+            expected_policy_version=req_ver,
+            payload_hash=arbitration.payload_hash,
+            observed_plot_ids=arbitration.observed_plot_ids,
+        )
+        if not outcome.idempotent_replay:
+            self._sync_policy_version(
+                outcome.policy_version, self._accum.current_weights
+            )
+        return {
+            "recheck_key": outcome.recheck_key,
+            "epoch_id": outcome.epoch_id,
+            "policy_version": outcome.policy_version,
+            "expected_policy_version": outcome.expected_policy_version,
+            "idempotent_replay": outcome.idempotent_replay,
+            "status": outcome.status,
+            "observed_count": outcome.observed_count,
+            "released_plot_ids": list(outcome.released_plot_ids),
+            "retained_plot_ids": list(outcome.retained_plot_ids),
+            "restricted_plot_ids": list(outcome.restricted_plot_ids),
+            "restricted_plots": self.get_restricted_plots(),
+        }
+
+    def get_restricted_plots(self) -> list[dict[str, Any]]:
+        """Return the current restricted plot list with the last valid basis per plot."""
+        return [
+            {
+                "plot_id": item.plot_id,
+                "shard_id": item.shard_id,
+                "severity": item.severity,
+                "source": item.source,
+                "basis_hold_id": item.basis_hold_id,
+                "reason": item.reason,
+                "epoch_id": item.epoch_id,
+                "policy_version": item.policy_version,
+            }
+            for item in self._db.list_restricted_plots()
+        ]
+
     def get_epochs_snapshot(self) -> dict[str, Any]:
-        """Return active epoch, checkpoint history, commits, and active frost holds."""
+        """Return active epoch, checkpoint history, commits, holds, and restriction ledger."""
         active = self._db.get_active_epoch()
         return {
             "active_epoch": asdict(active),
             "epochs": [asdict(item) for item in self._db.list_epochs()],
             "commits": [asdict(item) for item in self._db.list_commits()],
             "active_holds": [asdict(item) for item in self._db.list_active_holds()],
+            "restricted_plots": self.get_restricted_plots(),
+            "frost_rechecks": [
+                asdict(item) for item in self._db.list_frost_rechecks()
+            ],
         }

@@ -78,3 +78,64 @@ class RollbackOutcome:
     invalidated_commit_keys: tuple[str, ...]
     released_hold_ids: tuple[str, ...]
     restored_weights_json: str
+    rolled_back_recheck_keys: tuple[str, ...] = ()
+    deactivated_restriction_rows: int = 0
+    restored_restriction_rows: int = 0
+
+
+class RecheckValidationError(ValueError):
+    """Raised when a frost recheck references unknown or already-released plot records."""
+
+
+@dataclass(frozen=True)
+class PlotRestrictionRecord:
+    """One immutable row of the per-plot frost restriction ledger (full audit trail)."""
+
+    row_id: int
+    plot_id: str
+    shard_id: str
+    severity: str
+    source: str
+    basis_hold_id: str
+    reason: str
+    epoch_id: int
+    policy_version: int
+    active: int
+    superseded_by_row: int | None
+    created_ts: int
+
+
+@dataclass(frozen=True)
+class FrostRecheckRecord:
+    """Idempotent frost recheck receipt stored in frost_rechecks."""
+
+    recheck_key: str
+    epoch_id: int
+    policy_version: int
+    expected_policy_version: int
+    payload_hash: str
+    observed_count: int
+    released_plot_ids: tuple[str, ...]
+    retained_plot_ids: tuple[str, ...]
+    restricted_plot_ids: tuple[str, ...]
+    idempotent_replay: bool
+    status: str
+    created_ts: int
+
+
+@dataclass(frozen=True)
+class FrostRecheckOutcome:
+    """Transactional result of applying or replaying one frost recheck."""
+
+    recheck_key: str
+    epoch_id: int
+    policy_version: int
+    expected_policy_version: int
+    payload_hash: str
+    observed_count: int
+    released_plot_ids: tuple[str, ...]
+    retained_plot_ids: tuple[str, ...]
+    restricted_plot_ids: tuple[str, ...]
+    idempotent_replay: bool
+    status: str
+    receipt: FrostRecheckRecord
